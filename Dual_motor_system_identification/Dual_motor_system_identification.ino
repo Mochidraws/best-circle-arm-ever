@@ -52,11 +52,12 @@
 // TEST SETTINGS
 // ========================================================
 
-const int pwmLevels[] = {50,100,150};
+const int pwmLevels[] = {0,25,50,75,100,125,150,175,200,225,250};
 
-const int NUM_TESTS = 3;
+const int NUM_TESTS = 11;
 
-const unsigned long TEST_DURATION_MS = 3000;
+const int driveMs[]   = {2000, 2000, 1200, 800, 600,  500,  400,  400,  400,  400};
+
 
 volatile long encoderCount = 0;
 
@@ -224,8 +225,8 @@ void loop()
         // ------------------------------
 
         if(millis() - testStartTime
-           >= TEST_DURATION_MS)
-        {
+           >= driveMs[testIndex]
+        
             runningTest = false;
 
             setMotor(0,0);
