@@ -51,8 +51,8 @@ const int shape3_m1[] = {-194, -193, -193, -193, -193, -193, -193, -192, -192, -
 int point_index = 0;            // which setpoint motor is currently targeting
 const float time_per_point[] = {3.5, 2.625, 1.125};    // ms to spend on each encoder point
 float e_sum = 0; // Integral sum
-float ki = 90; // Integral control gain
-const float i_max = 70; // Integral control signal limiter. Prevents extreme buildup and overshoot.
+float ki = 140; // Integral control gain
+const float i_max = 300; // Integral control signal limiter. Prevents extreme buildup and overshoot.
 float kd = 0;     // Derivative control gain
 int e_prev = 0;      // Arithmetic for Derivative error
 float d_term = 0;    // filtered de/dt (counts/s)
@@ -77,8 +77,8 @@ const int shape3_m2[] = {373, 372, 370, 369, 368, 367, 365, 364, 363, 361, 360, 
 }; // shape 3 (circle) points for motor 2
 int point_index_2 = 0;            // which setpoint we're currently targeting
 float e_sum_2 = 0; //Integral sum
-float ki_2 = 90; //Integral control gain
-const float i_max_2 = 70;
+float ki_2 = 140; //Integral control gain
+const float i_max_2 = 300;
 float kd_2 = 0;
 int e_prev_2 = 0;
 float d_term_2 = 0;
@@ -115,7 +115,7 @@ const int shape_len[] = { sizeof(shape1_m1) / sizeof(int),
                           sizeof(shape2_m1) / sizeof(int),
                           sizeof(shape3_m1) / sizeof(int) };
 const int NUM_SHAPES = 3; // Change depending on number of different shape arrays to draw
-int shape = 0;  // Target shape of run
+int shape = 2;  // Target shape of run
 // compile-time check that each shape's two motor arrays are the same length
 static_assert(sizeof(shape1_m1) == sizeof(shape1_m2), "shape 1: M1/M2 lengths differ");
 static_assert(sizeof(shape2_m1) == sizeof(shape2_m2), "shape 2: M1/M2 lengths differ");
