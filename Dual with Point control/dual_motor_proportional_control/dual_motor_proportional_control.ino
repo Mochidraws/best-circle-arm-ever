@@ -35,7 +35,7 @@ Servo pen; // Variable called pen, its type is servo :O
 // ---------- Motor 1 variables ----------
 volatile int posi = 0;     // volatile, integer because counts are discrete
 float ref = 0;            // Active encoder point motors aim for
-float kp = 15;            // proportional gain
+float kp = 20;            // proportional gain
 int pos = 0;               // output encoder position from the gearbox
 int e = 0;                 // error between ref and pos
 int u_amplitude = 0;       // amplitude of the PID calculated control signal
@@ -49,17 +49,17 @@ int point_index = 0;            // which setpoint motor is currently targeting
 float time_per_point[] = {3.5, 2.625, 1.125};    // ms to spend on each encoder point
 float e_sum = 0; // Integral sum
 float ki = 90; // Integral control gain
-float i_max = 70; // Integral control signal limiter. Prevents extreme buildup and overshoot.
+float i_max = 40; // Integral control signal limiter. Prevents extreme buildup and overshoot.
 float kd = 0;     // Derivative control gain
 int e_prev = 0;      // Arithmetic for Derivative error
 float d_term = 0;    // filtered de/dt (counts/s)
-float kv = 0;
+float kv = 0.07;
 int pos_prev = 0;
 
 // ---------- Motor 2 variables (independent of motor 1) ----------
 volatile int posi_2 = 0;
 float ref_2 = 0;
-float kp_2 = 15;
+float kp_2 = 20;
 int pos_2 = 0;
 int e_2 = 0;
 int u_amplitude_2 = 0;
@@ -72,11 +72,11 @@ const int shape3_m2[] = {373, 372, 370, 369, 367, 366, 365, 363, 362, 360, 359, 
 int point_index_2 = 0;            // which setpoint we're currently targeting
 float e_sum_2 = 0; //Integral sum
 float ki_2 = 90; //Integral control gain
-float i_max_2 = 70;
+float i_max_2 = 40;
 float kd_2 = 0;
 int e_prev_2 = 0;
 float d_term_2 = 0;
-float kv_2 = 0;
+float kv_2 = 0.07;
 int pos_prev_2 = 0;
 
 // ---------- Shared ----------
@@ -86,6 +86,7 @@ unsigned long Ts_us = 2000;  // derivative sample period (2 ms)
 float d_alpha = 0.4;         // derivative filter: smaller = smoother but more lag
 unsigned long t_prev_us = 0;
 unsigned long time_start_us = 0, time_start_us_2 = 0;   // timebase
+int iengage = 40;
 
 // ---------- RAM log (filled while running, printed in IDLE) ----------
 struct LogRec {
@@ -138,7 +139,7 @@ unsigned long home_in_band_since = 0;
 const unsigned long debounce_ms = 30;       // Button press debounce prevents multiple inputs from one button press
 
 // ---------- Derivative Adapative Gain -----------
-float KD_STRAIGHT = 0.3, KD_CORNER = 1.5, KD_CIRCLE = 1.2;   // starting guesses
+float KD_STRAIGHT = 0.3, KD_CORNER = 0.6, KD_CIRCLE = 1.2;   // starting guesses
 int LEAD = 40, LAG = 40;                    // points
 const int corners_s1[] = {200, 400, 600, 800}; // Corner Points shape 1 (square)
 const int corners_s2[] = {267, 533, 800}; // Corner Points shape 2 (triangle)
@@ -296,7 +297,7 @@ ATOMIC() { pos = posi >> 1; }       // and pos_2 = posi_2 >> 1
     e_sum += e * dt;
     if (ki > 0) e_sum = constrain(e_sum, -i_max / ki, i_max / ki);
     if (state == ST_RUNNING && !trajectory_complete &&
-    (abs(kp * e + kd * d_term) < 90)) e_sum = 0;
+    (abs(kp * e + kd * d_term) < iengage)) e_sum = 0;
   }
 
   int nxt = min(point_index + 1, shape_len[shape] - 1);
@@ -355,7 +356,7 @@ ATOMIC() { pos_2 = posi_2 >> 1; }       // and pos_2 = posi_2 >> 1
     e_sum_2 += e_2 * dt;
     if (ki_2 > 0) e_sum_2 = constrain(e_sum_2, -i_max_2 / ki_2, i_max_2 / ki_2);
     if (state == ST_RUNNING && !trajectory_complete &&
-    (abs(kp_2 * e_2 + kd_2 * d_term_2) < 90)) e_sum_2 = 0;
+    (abs(kp_2 * e_2 + kd_2 * d_term_2) < iengage)) e_sum_2 = 0;
   }
 
   int nxt_2 = min(point_index_2 + 1, shape_len[shape] - 1);
@@ -687,6 +688,10 @@ void handleCommand(char* line) {
     KD_CORNER = a;
     Serial.print("KD_CORNER="); Serial.println(KD_CORNER);
   }
+  else if (!strcmp(name, "ing") && n >= 1) {
+    iengage = a;
+    Serial.print("iengage="); Serial.println(iengage);
+  }
   else if (!strcmp(name, "kdo") && n >= 1) {
     KD_CIRCLE = a;
     Serial.print("KD_CIRCLE="); Serial.println(KD_CIRCLE);
@@ -736,6 +741,7 @@ void handleCommand(char* line) {
     Serial.print(" kv="); Serial.print(kv); Serial.print(" kv_2="); Serial.print(kv_2);
     Serial.print(" i_max="); Serial.print(i_max); Serial.print(" i_max_2="); Serial.println(i_max_2);
     Serial.print("KD_STRAIGHT="); Serial.print(KD_STRAIGHT);
+    Serial.print("iengage="); Serial.print(iengage);
     Serial.print(" KD_CORNER="); Serial.print(KD_CORNER);
     Serial.print(" KD_CIRCLE="); Serial.println(KD_CIRCLE);
     Serial.print("LEAD="); Serial.print(LEAD); Serial.print(" LAG="); Serial.print(LAG);
