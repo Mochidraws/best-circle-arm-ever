@@ -1,11 +1,11 @@
 import sys, time, serial
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "COM6"   # e.g. COM5, /dev/ttyACM0
+PORT = sys.argv[1] if len(sys.argv) > 1 else "COM5"   # e.g. COM5, /dev/ttyACM0
 BAUD = 230400
 
 HEADER = ("t,shape,"
-          "ref_1,pos_1,e_1,P_1,I_1,D_1,u_1,"
-          "ref_2,pos_2,e_2,P_2,I_2,D_2,u_2")
+          "ref_1,pos_1,e_1,P_1,I_1,D_1,FF_1,u_1,"
+          "ref_2,pos_2,e_2,P_2,I_2,D_2,FF_2,u_2")
 NCOLS = HEADER.count(",") + 1
 
 fname = time.strftime("rig_log_%Y%m%d_%H%M%S.csv")
