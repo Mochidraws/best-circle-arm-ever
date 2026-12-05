@@ -170,6 +170,7 @@ const int* const corners[] = { corners_s1, corners_s2 };
 const int N_CORNERS_S1 = sizeof(corners_s1) / sizeof(int);
 const int N_CORNERS_S2 = sizeof(corners_s2) / sizeof(int);
 const int N_CORNERS[] = { N_CORNERS_S1, N_CORNERS_S2 };
+int REFVEL_WIN = 8;   // half-width (in points) of the window used for ref_vel
 
 float kdSchedule(int idx) {
   float w = 0;
@@ -353,8 +354,8 @@ if (state == ST_RUNNING && !trajectory_complete) {
 
   int nxt = min(point_index + 1, shape_len[shape] - 1);
 // motor 1 (replace the ref_vel and u_f lines)
-int a = max(point_index - 8, 0);
-int b = min(point_index + 8, shape_len[shape] - 1);
+int a = max(point_index - REFVEL_WIN, 0);
+int b = min(point_index + REFVEL_WIN, shape_len[shape] - 1);
 float ref_vel = (shapes_m1[shape][b] - shapes_m1[shape][a]) / ((b - a) * time_per_point[shape] / 1000.0f);
 if (state != ST_RUNNING || trajectory_complete) ref_vel = 0;   // no push while homing/settling
 d_contrib = constrain(kd * (d_term + ref_vel), -D_MAX, D_MAX);
@@ -411,8 +412,8 @@ u_f = kp*e + ki*e_sum + d_contrib + ff_term;
   }
 
   int nxt_2 = min(point_index_2 + 1, shape_len[shape] - 1);
-  int a_2 = max(point_index_2 - 8, 0);
-  int b_2 = min(point_index_2 + 8, shape_len[shape] - 1);
+int a_2 = max(point_index_2 - REFVEL_WIN, 0);
+int b_2 = min(point_index_2 + REFVEL_WIN, shape_len[shape] - 1);
   float ref_vel_2 = (shapes_m2[shape][b_2] - shapes_m2[shape][a_2]) / ((b_2 - a_2) * time_per_point[shape] / 1000.0f);
   if (state != ST_RUNNING || trajectory_complete) ref_vel_2 = 0;
 d_contrib_2 = constrain(kd_2 * (d_term_2 + ref_vel_2), -D_MAX, D_MAX);
@@ -800,6 +801,10 @@ void handleCommand(char* line) {
     iengage = a;
     Serial.print("iengage="); Serial.println(iengage);
   }
+  else if (!strcmp(name, "rvw") && n >= 1 && a >= 1 && a <= 200) {   // rvw <points>
+    REFVEL_WIN = (int)a;
+    Serial.print("REFVEL_WIN="); Serial.println(REFVEL_WIN);
+  }
   else if (!strcmp(name, "kdo") && n >= 1) {
     KD_CIRCLE = a;
     Serial.print("KD_CIRCLE="); Serial.println(KD_CIRCLE);
@@ -919,6 +924,7 @@ void handleCommand(char* line) {
     Serial.print(" kv="); Serial.print(kv); Serial.print(" kv_2="); Serial.print(kv_2);
     Serial.print(" i_max="); Serial.print(i_max); Serial.print(" i_max_2="); Serial.println(i_max_2);
     Serial.print("KD_STRAIGHT="); Serial.print(KD_STRAIGHT);
+    Serial.print("REFVEL_WIN="); Serial.println(REFVEL_WIN);
     Serial.print("iengage="); Serial.print(iengage);
     Serial.print("pen_drop_index=");
     for (int i = 0; i < NUM_SHAPES; i++) { Serial.print(pen_drop_index[i]); Serial.print(" "); }
