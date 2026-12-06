@@ -8,21 +8,48 @@ HEADER = ("t,shape,"
           "ref_2,pos_2,e_2,P_2,I_2,D_2,FF_2,u_2")
 NCOLS = HEADER.count(",") + 1
 
-fname = time.strftime("rig_log_%Y%m%d_%H%M%S.csv")
+stamp = time.strftime("%Y%m%d_%H%M%S")
+run_no = 0
+f = None
+rows = 0
 
-with serial.Serial(PORT, BAUD, timeout=1) as ser, open(fname, "w", newline="") as f:
+def close_run():
+    """Finish the current run's file and report how many rows it holds."""
+    global f, rows
+    if f:
+        f.close()
+        print(f"--- run {run_no} saved: {rows} rows -> {f.name}")
+        f = None
+        rows = 0
+
+def open_run(shape):
+    global f, run_no, rows
+    run_no += 1
+    name = f"rig_log_{stamp}_run{run_no}_shape{shape}.csv"
+    f = open(name, "w", newline="")
     f.write(HEADER + "\n")
-    print(f"Logging {PORT} -> {fname}  (Ctrl+C to stop)")
+    rows = 0
+
+with serial.Serial(PORT, BAUD, timeout=1) as ser:
+    print(f"Logging {PORT}  (Ctrl+C to stop)")
     try:
         while True:
             line = ser.readline().decode(errors="ignore").strip()
             if not line:
                 continue
             print(line)                                 # show every line live
+
             if line.startswith("DATA,"):
                 row = line[5:]
-                if row.count(",") + 1 == NCOLS:         # skip partial/corrupt lines
-                    f.write(row + "\n")
-                    f.flush()
+                if row.count(",") + 1 != NCOLS:         # skip partial/corrupt lines
+                    continue
+                if f is None:                           # first DATA line of a new dump
+                    open_run(row.split(",")[1])         # shape is column 2
+                f.write(row + "\n")
+                f.flush()
+                rows += 1
+            else:
+                close_run()                             # any other line ends the dump
     except KeyboardInterrupt:
+        close_run()
         print("Stopped.")

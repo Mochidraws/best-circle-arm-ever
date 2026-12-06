@@ -33,6 +33,11 @@ Servo pen; // Variable called pen, its type is servo :O
 #define IN3 14
 #define IN4 15
 
+// ---------- Idle test drive ----------
+int           td_motor = 0;        // 0 = off, 1 or 2
+int           td_pwm   = 0;        // signed, -255..255
+unsigned long td_end   = 0;        // millis() when the drive stops
+
 // ---------- Motor 1 variables ----------
 volatile int posi = 0;     // volatile, integer because counts are discrete
 float ref = 0;            // Active encoder point motors aim for
@@ -126,6 +131,12 @@ uint16_t log_count = 0;
 uint16_t log_dropped = 0;
 int logged_idx = -1, logged_idx_2 = -1;   // last point indices that were logged
 
+// ---------- Feedforward (kv) deadband schedule, motor 2 ----------
+// Within +/-KV_DEADBAND counts of ref_2 = 0, kv_2 is multiplied by a triangular ramp:
+// 1.0 at the edge of the band, rising linearly to KV_DEADBAND_MULT at ref_2 = 0.
+int   KV_DEADBAND      = 174;   // counts either side of 0 (~30 degrees)
+float KV_DEADBAND_MULT = 1.0;   // peak multiplier at ref_2 = 0 (1.0 = feature off)
+int   KV_CLIP_W        = 0;     // half-width of the flat top, counts (0 = sharp triangle)
 
 // ---------- Shape selection ----------
 const int* const shapes_m1[] = { shape1_m1, shape2_m1, shape3_m1 };
@@ -155,7 +166,7 @@ bool final_settle_timing = false;
 unsigned long final_settle_since = 0;
 
 const int U_MAX_RUN  = 256;                 // Amplitude limit while drawing shape
-const int U_MAX_HOME = 80;                  // Amplitude limit while homing
+const int U_MAX_HOME = 100;                  // Amplitude limit while homing
 const int HOME_TOLERANCE = 5;               // Tolerance in encoder counts for state > ST_HOMED
 const unsigned long HOME_SETTLE_MS = 7000;  // Settling time for how long motors must be within HOME_TOLERANCE
 unsigned long home_in_band_since = 0;
@@ -172,14 +183,62 @@ const int N_CORNERS_S2 = sizeof(corners_s2) / sizeof(int);
 const int N_CORNERS[] = { N_CORNERS_S1, N_CORNERS_S2 };
 int REFVEL_WIN = 8;   // half-width (in points) of the window used for ref_vel
 
-float kdSchedule(int idx) {
+// ---------- Proportional Adaptive Gain ----------
+// kp / kp_2 are the *effective* gains used by the controller, recomputed every loop
+// from kp_base / kp_base_2 (the straight-line gains set by the 'kp' command).
+float kp_base = 20, kp_base_2 = 20;
+float KP_CORNER_MULT = 1.0;   // gain multiplier at the centre of a corner
+float KP_CIRCLE_MULT = 1.0;   // gain multiplier for the circle
+
+// ---------- Derivative zeroing on reference direction change ----------
+int DHOLD_PTS = 3;                       // points to hold d_term at 0 after a reversal (0 = one-shot reset only)
+int ref_dir_1 = 0, ref_dir_2 = 0;        // last non-zero direction of each reference
+int dhold_until_1 = -1, dhold_until_2 = -1;  // d_term forced to 0 while point_index < this
+
+// True if the reference reversed direction somewhere between points 'from' and 'to'.
+// Plateaus (equal consecutive values) are skipped, so the last real direction is remembered.
+bool refReversed(const int* arr, int from, int to, int &last_dir) {
+  bool changed = false;
+  for (int k = from + 1; k <= to; k++) {
+    int dl = arr[k] - arr[k - 1];
+    int dir = (dl > 0) - (dl < 0);
+    if (dir == 0) continue;
+    if (last_dir != 0 && dir != last_dir) changed = true;
+    last_dir = dir;
+  }
+  return changed;
+}
+
+// 0 = on a straight, 1 = exactly on a corner, triangular ramp over LEAD/LAG points
+float cornerWeight(int idx) {
   float w = 0;
   for (int k = 0; k < N_CORNERS[shape]; k++) {
     int d = idx - corners[shape][k];                  // negative = approaching
     float x = (d < 0) ? -d / (float)LEAD : d / (float)LAG;
-    w = max(w, 1.0f - x);                         // triangular, clipped at 0
+    w = max(w, 1.0f - x);
   }
-  return KD_STRAIGHT + w * (KD_CORNER - KD_STRAIGHT);
+  return w;
+}
+
+float kdSchedule(int idx) {
+  return KD_STRAIGHT + cornerWeight(idx) * (KD_CORNER - KD_STRAIGHT);
+}
+
+float kpMultSchedule(int idx) {
+  return 1.0f + cornerWeight(idx) * (KP_CORNER_MULT - 1.0f);
+}
+
+// 1.0 outside the deadband, ramping linearly up to KV_DEADBAND_MULT when r = 0
+// 1.0 outside the deadband, ramping linearly up to KV_DEADBAND_MULT, then flat
+// (clipped) for |r| <= KV_CLIP_W
+float kvMultSchedule(float r) {
+  if (KV_DEADBAND <= 0) return 1.0f;
+  float ar = fabsf(r);
+  if (ar >= KV_DEADBAND) return 1.0f;
+  int w = constrain(KV_CLIP_W, 0, KV_DEADBAND - 1);   // flat top must sit inside the band
+  if (ar <= w) return KV_DEADBAND_MULT;               // flat top
+  float x = (ar - w) / (float)(KV_DEADBAND - w);      // 0 at flat-top edge, 1 at band edge
+  return KV_DEADBAND_MULT + x * (1.0f - KV_DEADBAND_MULT);
 }
 
 void readEncoder();
@@ -237,6 +296,25 @@ void killDrive(const char* why, bool m1, bool m2) {
   state = ST_IDLE;
 }
 
+// Runs the test drive. Returns true while a drive is active (so the idle branch can skip its motor-off).
+bool testDriveUpdate() {
+  if (td_motor == 0) return false;
+
+  if (state != ST_IDLE || (long)(millis() - td_end) >= 0) {   // finished, or left IDLE
+    setMotor(0, 0, PWM_pin,   IN1, IN2);
+    setMotor(0, 0, PWM_pin_2, IN3, IN4);
+    Serial.print("drive: motor "); Serial.print(td_motor); Serial.println(" done");
+    td_motor = 0;
+    return false;
+  }
+
+  int dir = (td_pwm > 0) ? 1 : (td_pwm < 0) ? -1 : 0;
+  int amp = abs(td_pwm);
+  if (td_motor == 1) setMotor(dir, amp, PWM_pin,   IN1, IN2);
+  else               setMotor(dir, amp, PWM_pin_2, IN3, IN4);
+  return true;
+}
+
 // ============== MAIN CONTROL LOOP ================================================================
 
 void loop() {
@@ -252,13 +330,16 @@ void loop() {
   penLoop();
   printState(); // Print state of main and pen loop every 1s
 
-  // ---- Adaptive Derivative Gain -------
-if (state == ST_RUNNING || state == ST_PAUSED) {
-  if (shape <= 1) { kd = kd_2 = kdSchedule(point_index); }
-  else            { kd = kd_2 = KD_CIRCLE; }
-} else {
-  kd = kd_2 = KD_STRAIGHT;     // homing / homed / idle: low D, quantisation noise matters most here
-}
+  // ---- Adaptive Gains (Kd and Kp) -------
+  float kp_mult = 1.0f;
+  if (state == ST_RUNNING || state == ST_PAUSED) {
+    if (shape <= 1) { kd = kd_2 = kdSchedule(point_index); kp_mult = kpMultSchedule(point_index); }
+    else            { kd = kd_2 = KD_CIRCLE;               kp_mult = KP_CIRCLE_MULT; }
+  } else {
+    kd = kd_2 = KD_STRAIGHT;   // homing / homed / idle
+  }
+  kp   = kp_base   * kp_mult;
+  kp_2 = kp_base_2 * kp_mult;
 
   // ===================== BUTTON / STATE MACHINE =====================
   if (buttonPressed()) {
@@ -287,6 +368,8 @@ if (state == ST_RUNNING || state == ST_PAUSED) {
         final_settle_since = 0;
         log_count = 0;  log_dropped = 0;           // clear the RAM log for this run
         logged_idx = -1;  logged_idx_2 = -1;
+        ref_dir_1 = ref_dir_2 = 0;
+        dhold_until_1 = dhold_until_2 = -1;
         state = ST_RUNNING;
         Serial.println("RUNNING");
         break;
@@ -309,11 +392,13 @@ if (state == ST_RUNNING || state == ST_PAUSED) {
   }
 
   if (state == ST_IDLE || state == ST_PAUSED) {
-    setMotor(0, 0, PWM_pin,   IN1, IN2);   // motors off during idle
+  if (!testDriveUpdate()) {                 // only force motors off when no test drive is running
+    setMotor(0, 0, PWM_pin,   IN1, IN2);
     setMotor(0, 0, PWM_pin_2, IN3, IN4);
-    if (state == ST_IDLE && log_count > 0) dumpLog();   // motors are off, so blocking is fine
-    return;                                // skip control and printing during idle
   }
+  if (state == ST_IDLE && log_count > 0) dumpLog();
+  return;
+}
 
   // ===================== DERIVATIVE / INTEGRAL TIMING =====================
   bool d_update = false;
@@ -329,11 +414,18 @@ if (state == ST_RUNNING || state == ST_PAUSED) {
 unsigned long period_us = lroundf(time_per_point[shape] * 1000.0f);
 unsigned long now_pts = micros();    // one snapshot, shared by both motors
 
+bool rev1 = false;
+int old_idx_1 = point_index;
 if (state == ST_RUNNING && !trajectory_complete) {
   while ((now_pts - time_start_us) >= period_us &&
          point_index < shape_len[shape] - 1) {
     point_index++;
     time_start_us += period_us;      // advance by the period, not to "now", so no drift
+  }
+  if (point_index != old_idx_1 &&
+      refReversed(shapes_m1[shape], old_idx_1, point_index, ref_dir_1)) {
+    rev1 = true;
+    dhold_until_1 = point_index + DHOLD_PTS;
   }
 }
   ref = shapes_m1[shape][point_index]; // sets reference point
@@ -351,6 +443,9 @@ if (state == ST_RUNNING && !trajectory_complete) {
     if (state == ST_RUNNING && !trajectory_complete &&
     (abs(kp * e + kd * d_term) < iengage)) e_sum = 0;
   }
+
+  if (rev1 || point_index < dhold_until_1) d_term = 0;   // zero on reversal, then hold for DHOLD_PTS points
+  if (rev1) e_sum = 0;                                   // integral: one-shot zero on reversal only
 
   int nxt = min(point_index + 1, shape_len[shape] - 1);
 // motor 1 (replace the ref_vel and u_f lines)
@@ -382,11 +477,18 @@ u_f = kp*e + ki*e_sum + d_contrib + ff_term;
   setMotor(u_sign, u_amplitude, PWM_pin, IN1, IN2); // Carries out motor 1 function with these variables
 
   // ===================== MOTOR 2 =====================
+  bool rev2 = false;
+  int old_idx_2 = point_index_2;
   if (state == ST_RUNNING && !trajectory_complete) {
     while ((now_pts - time_start_us_2) >= period_us &&
            point_index_2 < shape_len[shape] - 1) {
       point_index_2++;
       time_start_us_2 += period_us;
+    }
+    if (point_index_2 != old_idx_2 &&
+        refReversed(shapes_m2[shape], old_idx_2, point_index_2, ref_dir_2)) {
+      rev2 = true;
+      dhold_until_2 = point_index_2 + DHOLD_PTS;
     }
   }
 
@@ -411,13 +513,16 @@ u_f = kp*e + ki*e_sum + d_contrib + ff_term;
     (abs(kp_2 * e_2 + kd_2 * d_term_2) < iengage)) e_sum_2 = 0;
   }
 
+  if (rev2 || point_index_2 < dhold_until_2) d_term_2 = 0;
+  if (rev2) e_sum_2 = 0;
+
   int nxt_2 = min(point_index_2 + 1, shape_len[shape] - 1);
 int a_2 = max(point_index_2 - REFVEL_WIN, 0);
 int b_2 = min(point_index_2 + REFVEL_WIN, shape_len[shape] - 1);
   float ref_vel_2 = (shapes_m2[shape][b_2] - shapes_m2[shape][a_2]) / ((b_2 - a_2) * time_per_point[shape] / 1000.0f);
   if (state != ST_RUNNING || trajectory_complete) ref_vel_2 = 0;
 d_contrib_2 = constrain(kd_2 * (d_term_2 + ref_vel_2), -D_MAX, D_MAX);
-ff_term_2   = kv_2 * ref_vel_2;
+ff_term_2   = kv_2 * kvMultSchedule(ref_2) * ref_vel_2;
 u_f_2 = kp_2 * e_2 + ki_2 * e_sum_2 + d_contrib_2 + ff_term_2;
 
   if (state == ST_HOMED && abs(e_2) <= HOME_TOLERANCE) {
@@ -530,7 +635,7 @@ u_f_2 = kp_2 * e_2 + ki_2 * e_sum_2 + d_contrib_2 + ff_term_2;
   }
 
   // ===================== LOGGING: one record per reference point change =====================
-  if (state == ST_RUNNING && (point_index != logged_idx || point_index_2 != logged_idx_2)) {
+  if (state == ST_RUNNING && point_index != logged_idx) {
     logged_idx = point_index;
     logged_idx_2 = point_index_2;
     logPush();
@@ -770,12 +875,17 @@ void handleCommand(char* line) {
     Serial.print("ki="); Serial.print(ki); Serial.print(" ki_2="); Serial.println(ki_2);
   }
   else if (!strcmp(name, "kp") && n >= 1 && v1 >= 0 && v2 >= 0) {
-    kp = v1;  kp_2 = v2;
-    Serial.print("kp="); Serial.print(kp); Serial.print(" kp_2="); Serial.println(kp_2);
+    kp_base = v1;  kp_base_2 = v2;
+    kp = kp_base;  kp_2 = kp_base_2;
+    Serial.print("kp_base="); Serial.print(kp_base); Serial.print(" kp_base_2="); Serial.println(kp_base_2);
   }
   else if (!strcmp(name, "kv") && n >= 1) {
     kv = v1;  kv_2 = v2;
     Serial.print("kv="); Serial.print(kv); Serial.print(" kv_2="); Serial.println(kv_2);
+  }
+  else if (!strcmp(name, "kvc") && n >= 1 && a >= 0 && a <= 2000) {   // kvc <flat-top half-width, counts>
+    KV_CLIP_W = (int)a;
+    Serial.print("KV_CLIP_W="); Serial.println(KV_CLIP_W);
   }
   else if (!strcmp(name, "imax") && n >= 1 && v1 > 0 && v2 > 0) {
     i_max = v1;  i_max_2 = v2;
@@ -796,6 +906,22 @@ void handleCommand(char* line) {
   else if (!strcmp(name, "kdc") && n >= 1) {
     KD_CORNER = a;
     Serial.print("KD_CORNER="); Serial.println(KD_CORNER);
+  }
+  else if (!strcmp(name, "kpc") && n >= 1 && a >= 0) {   // kpc <multiplier at corners>
+    KP_CORNER_MULT = a;
+    Serial.print("KP_CORNER_MULT="); Serial.println(KP_CORNER_MULT);
+  }
+  else if (!strcmp(name, "kpo") && n >= 1 && a >= 0) {   // kpo <multiplier for circle>
+    KP_CIRCLE_MULT = a;
+    Serial.print("KP_CIRCLE_MULT="); Serial.println(KP_CIRCLE_MULT);
+  }
+  else if (!strcmp(name, "kvm") && n >= 1 && a >= 0) {   // kvm <peak multiplier at ref_2 = 0>
+    KV_DEADBAND_MULT = a;
+    Serial.print("KV_DEADBAND_MULT="); Serial.println(KV_DEADBAND_MULT);
+  }
+  else if (!strcmp(name, "kvw") && n >= 1 && a >= 0 && a <= 2000) {   // kvw <deadband half-width, counts>
+    KV_DEADBAND = (int)a;
+    Serial.print("KV_DEADBAND="); Serial.println(KV_DEADBAND);
   }
   else if (!strcmp(name, "ing") && n >= 1) {
     iengage = a;
@@ -903,6 +1029,10 @@ void handleCommand(char* line) {
     Serial.print("BRAKE_PWM="); Serial.print(BRAKE_PWM);
     Serial.print(" BRAKE_MS="); Serial.println(BRAKE_MS);
   }
+  else if (!strcmp(name, "dhold") && n >= 1 && a >= 0 && a <= 200) {   // dhold <points>
+    DHOLD_PTS = (int)a;
+    Serial.print("DHOLD_PTS="); Serial.println(DHOLD_PTS);
+  }
   else if (!strcmp(name, "runaway") && n >= 2 && a > 0 && b > 0) {   // runaway <counts> <ms>
     RUNAWAY_ERR = (int)a;  RUNAWAY_MS = (unsigned long)b;
     Serial.print("RUNAWAY_ERR="); Serial.print(RUNAWAY_ERR);
@@ -920,10 +1050,19 @@ void handleCommand(char* line) {
   else if (!strcmp(name, "show")) {
     Serial.print("kp="); Serial.print(kp); Serial.print(" kp_2="); Serial.println(kp_2);
     Serial.print("shape="); Serial.println(shape + 1);
+    Serial.print("kp_base="); Serial.print(kp_base); Serial.print(" kp_base_2="); Serial.println(kp_base_2);
+    Serial.print("KP_CORNER_MULT="); Serial.print(KP_CORNER_MULT);
+    Serial.print(" KP_CIRCLE_MULT="); Serial.println(KP_CIRCLE_MULT);
     Serial.print("ki="); Serial.print(ki); Serial.print(" ki_2="); Serial.print(ki_2);
     Serial.print(" kv="); Serial.print(kv); Serial.print(" kv_2="); Serial.print(kv_2);
     Serial.print(" i_max="); Serial.print(i_max); Serial.print(" i_max_2="); Serial.println(i_max_2);
     Serial.print("KD_STRAIGHT="); Serial.print(KD_STRAIGHT);
+    Serial.print("KV_DEADBAND_MULT="); Serial.print(KV_DEADBAND_MULT);
+    Serial.print(" KV_DEADBAND="); Serial.print(KV_DEADBAND);
+    Serial.print(" KV_CLIP_W="); Serial.println(KV_CLIP_W);
+    Serial.print("KV_DEADBAND_MULT="); Serial.print(KV_DEADBAND_MULT);
+    Serial.print(" KV_DEADBAND="); Serial.println(KV_DEADBAND);
+    Serial.print("DHOLD_PTS="); Serial.println(DHOLD_PTS);
     Serial.print("REFVEL_WIN="); Serial.println(REFVEL_WIN);
     Serial.print("iengage="); Serial.print(iengage);
     Serial.print("pen_drop_index=");
@@ -939,6 +1078,23 @@ void handleCommand(char* line) {
     Serial.print("time_per_point=");
     for (int i = 0; i < NUM_SHAPES; i++) { Serial.print(time_per_point[i]); Serial.print(" "); }
     Serial.println();
+  }
+  else if (!strcmp(name, "drive") && n >= 1) {   // drive <1|2> <pwm> <ms>
+  // handleCommand only parses 2 values, so read the third token here
+  char* t3 = strtok(NULL, " ,\t");
+  float ms = t3 ? atof(t3) : -1;
+  int m = (int)a;
+  int p = (int)b;
+  if (state != ST_IDLE) {
+    Serial.println("drive: only allowed in IDLE");
+  } else if (m < 1 || m > 2 || p < -255 || p > 255 || ms <= 0 || ms > 5000) {
+    Serial.println("drive: use 'drive <1|2> <pwm -255..255> <ms 1..5000>'");
+  } else {
+    td_motor = m;  td_pwm = p;  td_end = millis() + (unsigned long)ms;
+    Serial.print("drive: motor "); Serial.print(m);
+    Serial.print(" pwm="); Serial.print(p);
+    Serial.print(" ms="); Serial.println((unsigned long)ms);
+    }
   }
   else {
     Serial.println("unknown/invalid command");
