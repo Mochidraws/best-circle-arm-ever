@@ -134,7 +134,7 @@ int logged_idx = -1, logged_idx_2 = -1;   // last point indices that were logged
 // ---------- Feedforward (kv) deadband schedule, motor 2 ----------
 // Within +/-KV_DEADBAND counts of ref_2 = 0, kv_2 is multiplied by a triangular ramp:
 // 1.0 at the edge of the band, rising linearly to KV_DEADBAND_MULT at ref_2 = 0.
-int   KV_DEADBAND      = 174;   // counts either side of 0 (~30 degrees)
+int   KV_DEADBAND      = 0;   // counts either side of 0 (~30 degrees)
 float KV_DEADBAND_MULT = 1.0;   // peak multiplier at ref_2 = 0 (1.0 = feature off)
 int   KV_CLIP_W        = 0;     // half-width of the flat top, counts (0 = sharp triangle)
 
