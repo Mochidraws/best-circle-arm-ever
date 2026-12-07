@@ -108,6 +108,10 @@ unsigned long BRAKE_MS  = 100;
 volatile uint32_t isr_calls = 0;     // how many times motor 1's ISR has fired
 volatile uint32_t isr_calls_2 = 0;   // how many times motor 2's ISR has fired
 
+// ---------- Acceleration feedforward ----------
+float ka = 0, ka_2 = 0;              // accel FF gain (PWM per count/s^2), per motor
+int   ACCEL_WIN = 20;                // half-width (points) of the second-difference window
+float fa_term = 0, fa_term_2 = 0;    // accel FF contribution, for logging
 
 void rearmGuard() {
   unsigned long t = millis();
@@ -120,10 +124,12 @@ void rearmGuard() {
 struct LogRec {
   uint32_t ms;
   float    p, i, d, ff, p2, i2, d2, ff2;
+  float    fa, fa2;
   int16_t  ref, pos, e, u;
   int16_t  ref2, pos2, e2, u2;
+  int16_t  idx, idx2;                       // NEW: point_index for M1 / M2
   uint8_t  shape;
-};                                   // 56 bytes                              // 48 bytes
+};                                          // ~68 bytes -> 2200 records = ~150 KB, still fits                                     // ~64 bytes -> 2200 records = ~140 KB, still fits                                 // 56 bytes                              // 48 bytes
 
 const uint16_t LOG_MAX = 2200;       // ~77 KB, well within the Pico's 264 KB RAM
 LogRec log_buf[LOG_MAX];
@@ -315,6 +321,21 @@ bool testDriveUpdate() {
   return true;
 }
 
+// Reference velocity (counts/s) and acceleration (counts/s^2) at point idx.
+// Velocity: central difference over +/-REFVEL_WIN. Acceleration: central second
+// difference over +/-ACCEL_WIN, forced to 0 within ACCEL_WIN points of either end.
+void refDerivs(const int* arr, int idx, int len, float tpp_ms, float &vel, float &acc) {
+  float tpp = tpp_ms / 1000.0f;                       // seconds per point
+  int a = max(idx - REFVEL_WIN, 0);
+  int b = min(idx + REFVEL_WIN, len - 1);
+  vel = (b > a) ? (arr[b] - arr[a]) / ((b - a) * tpp) : 0;
+
+  int w = ACCEL_WIN;
+  if (idx - w < 0 || idx + w > len - 1) { acc = 0; return; }
+  float h = w * tpp;
+  acc = (arr[idx + w] - 2.0f * arr[idx] + arr[idx - w]) / (h * h);
+}
+
 // ============== MAIN CONTROL LOOP ================================================================
 
 void loop() {
@@ -400,146 +421,114 @@ void loop() {
   return;
 }
 
-  // ===================== DERIVATIVE / INTEGRAL TIMING =====================
-  bool d_update = false;
-  float dt = 0;
+  // ===================== FIXED-PERIOD CONTROL TICK =====================
   unsigned long now_us = micros();
-  if (now_us - t_prev_us >= Ts_us) {  // if time to take a sample, take a sample..
-    dt = (now_us - t_prev_us) / 1e6;
+  if (now_us - t_prev_us >= Ts_us) {
+    float dt = (now_us - t_prev_us) / 1e6f;
     t_prev_us = now_us;
-    d_update = true;
-  }
 
-  // ===================== MOTOR 1 =====================
-unsigned long period_us = lroundf(time_per_point[shape] * 1000.0f);
-unsigned long now_pts = micros();    // one snapshot, shared by both motors
+    unsigned long period_us = lroundf(time_per_point[shape] * 1000.0f);
 
-bool rev1 = false;
-int old_idx_1 = point_index;
-if (state == ST_RUNNING && !trajectory_complete) {
-  while ((now_pts - time_start_us) >= period_us &&
-         point_index < shape_len[shape] - 1) {
-    point_index++;
-    time_start_us += period_us;      // advance by the period, not to "now", so no drift
-  }
-  if (point_index != old_idx_1 &&
-      refReversed(shapes_m1[shape], old_idx_1, point_index, ref_dir_1)) {
-    rev1 = true;
-    dhold_until_1 = point_index + DHOLD_PTS;
-  }
-}
-  ref = shapes_m1[shape][point_index]; // sets reference point
+    // ---------------- MOTOR 1 ----------------
+    bool rev1 = false;
+    int old_idx_1 = point_index;
+    if (state == ST_RUNNING && !trajectory_complete) {
+      while ((now_us - time_start_us) >= period_us &&
+             point_index < shape_len[shape] - 1) {
+        point_index++;
+        time_start_us += period_us;
+      }
+      if (point_index != old_idx_1 &&
+          refReversed(shapes_m1[shape], old_idx_1, point_index, ref_dir_1)) {
+        rev1 = true;
+        dhold_until_1 = point_index + DHOLD_PTS;
+      }
+    }
+    ref = shapes_m1[shape][point_index];
+    e = ref - pos;
 
-  e = ref - pos; // calcs error
-
-// state: int pos_prev, pos_prev_2;
-  if (d_update) {
-    float d_raw = -(pos - pos_prev) / dt;   // = d(error)/dt with ref held constant
+    // D: derivative of error over Ts (ref held constant)
+    float d_raw = -(pos - pos_prev) / dt;
     d_term = d_alpha * d_raw + (1 - d_alpha) * d_term;
     pos_prev = pos;
 
+    // I
     e_sum += e * dt;
     if (ki > 0) e_sum = constrain(e_sum, -i_max / ki, i_max / ki);
     if (state == ST_RUNNING && !trajectory_complete &&
-    (abs(kp * e + kd * d_term) < iengage)) e_sum = 0;
-  }
+        (abs(kp * e + kd * d_term) < iengage)) e_sum = 0;
 
-  if (rev1 || point_index < dhold_until_1) d_term = 0;   // zero on reversal, then hold for DHOLD_PTS points
-  if (rev1) e_sum = 0;                                   // integral: one-shot zero on reversal only
+    if (rev1 || point_index < dhold_until_1) d_term = 0;
+    if (rev1) e_sum = 0;
 
-  int nxt = min(point_index + 1, shape_len[shape] - 1);
-// motor 1 (replace the ref_vel and u_f lines)
-int a = max(point_index - REFVEL_WIN, 0);
-int b = min(point_index + REFVEL_WIN, shape_len[shape] - 1);
-float ref_vel = (shapes_m1[shape][b] - shapes_m1[shape][a]) / ((b - a) * time_per_point[shape] / 1000.0f);
-if (state != ST_RUNNING || trajectory_complete) ref_vel = 0;   // no push while homing/settling
-d_contrib = constrain(kd * (d_term + ref_vel), -D_MAX, D_MAX);
-ff_term   = kv * ref_vel;
-u_f = kp*e + ki*e_sum + d_contrib + ff_term;
+    // Feedforward inputs
+    float ref_vel, ref_acc;
+    refDerivs(shapes_m1[shape], point_index, shape_len[shape], time_per_point[shape], ref_vel, ref_acc);
+    if (state != ST_RUNNING || trajectory_complete) { ref_vel = 0; ref_acc = 0; }
 
-  // Homing/homed: inside the tolerance band, stop driving and clear the integral
-  if (state == ST_HOMED && abs(e) <= HOME_TOLERANCE) {
-    u_f = 0;
-    e_sum = 0;
-  }
+    d_contrib = constrain(kd * d_term, -D_MAX, D_MAX);   // pure D
+    ff_term   = kv * ref_vel;                            // velocity FF
+    fa_term   = ka * ref_acc;                            // acceleration FF
+    u_f = kp * e + ki * e_sum + d_contrib + ff_term + fa_term;
 
-  // sets direction of motor drive
-  u_sign = 0;
-  if (u_f < 0) u_sign = -1;
-  if (u_f > 0) u_sign = 1;
+    if (state == ST_HOMED && abs(e) <= HOME_TOLERANCE) { u_f = 0; e_sum = 0; }
 
-  // ensures drive PWM amplitude is within max limits
-  u_amplitude = abs(u_f);
-  if (u_amplitude > u_max_amplitude) {
-    u_amplitude = u_max_amplitude;
-  }
+    u_sign = (u_f > 0) - (u_f < 0);
+    u_amplitude = min((int)fabsf(u_f), u_max_amplitude);
+    setMotor(u_sign, u_amplitude, PWM_pin, IN1, IN2);
 
-  setMotor(u_sign, u_amplitude, PWM_pin, IN1, IN2); // Carries out motor 1 function with these variables
-
-  // ===================== MOTOR 2 =====================
-  bool rev2 = false;
-  int old_idx_2 = point_index_2;
-  if (state == ST_RUNNING && !trajectory_complete) {
-    while ((now_pts - time_start_us_2) >= period_us &&
-           point_index_2 < shape_len[shape] - 1) {
-      point_index_2++;
-      time_start_us_2 += period_us;
+    // ---------------- MOTOR 2 ----------------
+    bool rev2 = false;
+    int old_idx_2 = point_index_2;
+    if (state == ST_RUNNING && !trajectory_complete) {
+      while ((now_us - time_start_us_2) >= period_us &&
+             point_index_2 < shape_len[shape] - 1) {
+        point_index_2++;
+        time_start_us_2 += period_us;
+      }
+      if (point_index_2 != old_idx_2 &&
+          refReversed(shapes_m2[shape], old_idx_2, point_index_2, ref_dir_2)) {
+        rev2 = true;
+        dhold_until_2 = point_index_2 + DHOLD_PTS;
+      }
     }
-    if (point_index_2 != old_idx_2 &&
-        refReversed(shapes_m2[shape], old_idx_2, point_index_2, ref_dir_2)) {
-      rev2 = true;
-      dhold_until_2 = point_index_2 + DHOLD_PTS;
+
+    if (state == ST_RUNNING &&
+        point_index   >= shape_len[shape] - 1 &&
+        point_index_2 >= shape_len[shape] - 1) {
+      trajectory_complete = true;
     }
-  }
 
-  // Start final settling only once both motors have reached their last reference.
-  if (state == ST_RUNNING &&
-      point_index >= shape_len[shape] - 1 &&
-      point_index_2 >= shape_len[shape] - 1) {
-    trajectory_complete = true;
-  }
-  ref_2 = shapes_m2[shape][point_index_2];
+    ref_2 = shapes_m2[shape][point_index_2];
+    e_2 = ref_2 - pos_2;
 
-  e_2 = ref_2 - pos_2;
-
-  if (d_update) {
-    float d_raw_2 = -(pos_2 - pos_prev_2) / dt;   // = d(error)/dt with ref held constant
+    float d_raw_2 = -(pos_2 - pos_prev_2) / dt;
     d_term_2 = d_alpha * d_raw_2 + (1 - d_alpha) * d_term_2;
     pos_prev_2 = pos_2;
 
     e_sum_2 += e_2 * dt;
     if (ki_2 > 0) e_sum_2 = constrain(e_sum_2, -i_max_2 / ki_2, i_max_2 / ki_2);
     if (state == ST_RUNNING && !trajectory_complete &&
-    (abs(kp_2 * e_2 + kd_2 * d_term_2) < iengage)) e_sum_2 = 0;
+        (abs(kp_2 * e_2 + kd_2 * d_term_2) < iengage)) e_sum_2 = 0;
+
+    if (rev2 || point_index_2 < dhold_until_2) d_term_2 = 0;
+    if (rev2) e_sum_2 = 0;
+
+    float ref_vel_2, ref_acc_2;
+    refDerivs(shapes_m2[shape], point_index_2, shape_len[shape], time_per_point[shape], ref_vel_2, ref_acc_2);
+    if (state != ST_RUNNING || trajectory_complete) { ref_vel_2 = 0; ref_acc_2 = 0; }
+
+    d_contrib_2 = constrain(kd_2 * d_term_2, -D_MAX, D_MAX);
+    ff_term_2   = kv_2 * kvMultSchedule(ref_2) * ref_vel_2;
+    fa_term_2   = ka_2 * ref_acc_2;
+    u_f_2 = kp_2 * e_2 + ki_2 * e_sum_2 + d_contrib_2 + ff_term_2 + fa_term_2;
+
+    if (state == ST_HOMED && abs(e_2) <= HOME_TOLERANCE) { u_f_2 = 0; e_sum_2 = 0; }
+
+    u_sign_2 = (u_f_2 > 0) - (u_f_2 < 0);
+    u_amplitude_2 = min((int)fabsf(u_f_2), u_max_amplitude_2);
+    setMotor(u_sign_2, u_amplitude_2, PWM_pin_2, IN3, IN4);
   }
-
-  if (rev2 || point_index_2 < dhold_until_2) d_term_2 = 0;
-  if (rev2) e_sum_2 = 0;
-
-  int nxt_2 = min(point_index_2 + 1, shape_len[shape] - 1);
-int a_2 = max(point_index_2 - REFVEL_WIN, 0);
-int b_2 = min(point_index_2 + REFVEL_WIN, shape_len[shape] - 1);
-  float ref_vel_2 = (shapes_m2[shape][b_2] - shapes_m2[shape][a_2]) / ((b_2 - a_2) * time_per_point[shape] / 1000.0f);
-  if (state != ST_RUNNING || trajectory_complete) ref_vel_2 = 0;
-d_contrib_2 = constrain(kd_2 * (d_term_2 + ref_vel_2), -D_MAX, D_MAX);
-ff_term_2   = kv_2 * kvMultSchedule(ref_2) * ref_vel_2;
-u_f_2 = kp_2 * e_2 + ki_2 * e_sum_2 + d_contrib_2 + ff_term_2;
-
-  if (state == ST_HOMED && abs(e_2) <= HOME_TOLERANCE) {
-    u_f_2 = 0;
-    e_sum_2 = 0;
-  }
-
-  u_sign_2 = 0;
-  if (u_f_2 < 0) u_sign_2 = -1;
-  if (u_f_2 > 0) u_sign_2 = 1;
-
-  u_amplitude_2 = abs(u_f_2);
-  if (u_amplitude_2 > u_max_amplitude_2) {
-    u_amplitude_2 = u_max_amplitude_2;
-  }
-
-  setMotor(u_sign_2, u_amplitude_2, PWM_pin_2, IN3, IN4);
 
   // ===================== RUNAWAY GUARD =====================
 
@@ -802,25 +791,29 @@ void printState() {
 void logPush() {
   if (log_count >= LOG_MAX) { log_dropped++; return; }
   LogRec &r = log_buf[log_count++];
+  r.idx = point_index;   r.idx2 = point_index_2;
   r.ms = millis();   r.shape = shape + 1;
   r.ref = ref;       r.pos = pos;       r.e = e;
   r.p = kp * e;      r.i = ki * e_sum;  r.d = d_contrib;  r.ff = ff_term;
   r.u = u_sign * u_amplitude;
   r.ref2 = ref_2;    r.pos2 = pos_2;    r.e2 = e_2;
   r.p2 = kp_2 * e_2; r.i2 = ki_2 * e_sum_2; r.d2 = d_contrib_2; r.ff2 = ff_term_2;
+  r.fa = fa_term;    r.fa2 = fa_term_2;
   r.u2 = u_sign_2 * u_amplitude_2;
 }
 
 // Print everything stored. Only call with the motors off.
 void dumpLog() {
-  char line[160];
+  char line[256];
   for (uint16_t k = 0; k < log_count; k++) {
     const LogRec &r = log_buf[k];
-int n = snprintf(line, sizeof(line),
-  "DATA,%lu,%u,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%d\n",
-  (unsigned long)r.ms, r.shape,
-  r.ref, r.pos, r.e, r.p, r.i, r.d, r.ff, r.u,
-  r.ref2, r.pos2, r.e2, r.p2, r.i2, r.d2, r.ff2, r.u2);
+  int n = snprintf(line, sizeof(line),
+    "DATA,%lu,%u,"
+    "%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d,"
+    "%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d\n",
+    (unsigned long)r.ms, r.shape,
+    r.idx,  r.ref,  r.pos,  r.e,  r.p,  r.i,  r.d,  r.ff,  r.fa,  r.u,
+    r.idx2, r.ref2, r.pos2, r.e2, r.p2, r.i2, r.d2, r.ff2, r.fa2, r.u2);
     Serial.write((const uint8_t*)line, n);
     penLoop();    // IMPORTANT: keeps the pen servo's timed move running while we're stuck here
   }
@@ -890,6 +883,14 @@ void handleCommand(char* line) {
   else if (!strcmp(name, "imax") && n >= 1 && v1 > 0 && v2 > 0) {
     i_max = v1;  i_max_2 = v2;
     Serial.print("i_max="); Serial.print(i_max); Serial.print(" i_max_2="); Serial.println(i_max_2);
+  }
+  else if (!strcmp(name, "ka") && n >= 1) {              // ka <both> or ka <m1> <m2>
+    ka = v1;  ka_2 = v2;
+    Serial.print("ka="); Serial.print(ka); Serial.print(" ka_2="); Serial.println(ka_2);
+  }
+  else if (!strcmp(name, "aw") && n >= 1 && a >= 1 && a <= 200) {   // aw <points>
+    ACCEL_WIN = (int)a;
+    Serial.print("ACCEL_WIN="); Serial.println(ACCEL_WIN);
   }
   else if (!strcmp(name, "kds") && n >= 1) {
     KD_STRAIGHT = a;
@@ -1057,6 +1058,8 @@ void handleCommand(char* line) {
     Serial.print(" kv="); Serial.print(kv); Serial.print(" kv_2="); Serial.print(kv_2);
     Serial.print(" i_max="); Serial.print(i_max); Serial.print(" i_max_2="); Serial.println(i_max_2);
     Serial.print("KD_STRAIGHT="); Serial.print(KD_STRAIGHT);
+    Serial.print("ka="); Serial.print(ka); Serial.print(" ka_2="); Serial.print(ka_2);
+    Serial.print(" ACCEL_WIN="); Serial.println(ACCEL_WIN);
     Serial.print("KV_DEADBAND_MULT="); Serial.print(KV_DEADBAND_MULT);
     Serial.print(" KV_DEADBAND="); Serial.print(KV_DEADBAND);
     Serial.print(" KV_CLIP_W="); Serial.println(KV_CLIP_W);

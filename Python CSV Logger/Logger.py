@@ -4,8 +4,8 @@ PORT = sys.argv[1] if len(sys.argv) > 1 else "COM5"   # e.g. COM5, /dev/ttyACM0
 BAUD = 230400
 
 HEADER = ("t,shape,"
-          "ref_1,pos_1,e_1,P_1,I_1,D_1,FF_1,u_1,"
-          "ref_2,pos_2,e_2,P_2,I_2,D_2,FF_2,u_2")
+          "idx_1,ref_1,pos_1,e_1,P_1,I_1,D_1,FF_1,FA_1,u_1,"
+          "idx_2,ref_2,pos_2,e_2,P_2,I_2,D_2,FF_2,FA_2,u_2")
 NCOLS = HEADER.count(",") + 1
 
 stamp = time.strftime("%Y%m%d_%H%M%S")
