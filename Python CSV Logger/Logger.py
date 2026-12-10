@@ -1,4 +1,29 @@
-import sys, time, serial
+import sys, time, subprocess, serial
+
+PLOT_AFTER_RUN = True        # open the M1/M2 error chart when a run finishes
+
+# ---------------------------------------------------------------------------
+# Plot mode: `python this_script.py --plot <csv>` draws the chart and exits.
+# The logger launches itself this way so the figure never blocks logging.
+# ---------------------------------------------------------------------------
+if len(sys.argv) > 2 and sys.argv[1] == "--plot":
+    import numpy as np
+    import matplotlib.pyplot as plt
+
+    path = sys.argv[2]
+    d = np.genfromtxt(path, delimiter=",", names=True)
+
+    fig, ax = plt.subplots(figsize=(11, 5))
+    ax.plot(d["idx_1"], d["e_1"], label="M1", linewidth=1)
+    ax.plot(d["idx_1"], d["e_2"], label="M2", linewidth=1)
+    ax.set_xlabel("Reference IDX point")
+    ax.set_ylabel("Signed error (counts)")
+    ax.set_title(f"M1 and M2 signed error - {path}")
+    ax.grid(True)
+    ax.legend()
+    fig.tight_layout()
+    plt.show()
+    sys.exit(0)
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "COM5"   # e.g. COM5, /dev/ttyACM0
 BAUD = 230400
@@ -13,12 +38,27 @@ run_no = 0
 f = None
 rows = 0
 
+def launch_plot(path):
+    """Open the error chart in its own process so logging is not blocked."""
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True      # survive Ctrl+C in the logger
+    try:
+        subprocess.Popen([sys.executable, __file__, "--plot", path], **kwargs)
+    except Exception as exc:
+        print(f"(could not open plot: {exc})")
+
 def close_run():
-    """Finish the current run's file and report how many rows it holds."""
+    """Finish the current run's file, report rows, and open the chart."""
     global f, rows
     if f:
+        name = f.name
         f.close()
-        print(f"--- run {run_no} saved: {rows} rows -> {f.name}")
+        print(f"--- run {run_no} saved: {rows} rows -> {name}")
+        if PLOT_AFTER_RUN and rows > 0:
+            launch_plot(name)
         f = None
         rows = 0
 
