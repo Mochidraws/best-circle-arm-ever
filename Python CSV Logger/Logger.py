@@ -25,7 +25,7 @@ if len(sys.argv) > 2 and sys.argv[1] == "--plot":
     plt.show()
     sys.exit(0)
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "COM5"   # e.g. COM5, /dev/ttyACM0
+PORT = sys.argv[1] if len(sys.argv) > 1 else "COM6"   # e.g. COM5, /dev/ttyACM0
 BAUD = 230400
 
 HEADER = ("t,shape,"
