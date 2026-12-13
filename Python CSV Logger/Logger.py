@@ -1,6 +1,14 @@
-import sys, time, subprocess, serial
+import sys, os, time, subprocess, serial
 
 PLOT_AFTER_RUN = True        # open the M1/M2 error chart when a run finishes
+# Folder this script lives in; all CSVs are saved here regardless of where it's launched from
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Plot range (None = automatic). X is the reference IDX point, Y is signed error in counts.
+PLOT_IDX_MIN = None          # e.g. 100
+PLOT_IDX_MAX = None          # e.g. 400
+PLOT_Y_MIN   = None          # e.g. -15
+PLOT_Y_MAX   = None          # e.g. 15
 
 # ---------------------------------------------------------------------------
 # Plot mode: `python this_script.py --plot <csv>` draws the chart and exits.
@@ -13,9 +21,17 @@ if len(sys.argv) > 2 and sys.argv[1] == "--plot":
     path = sys.argv[2]
     d = np.genfromtxt(path, delimiter=",", names=True)
 
+    # Keep only points inside the chosen IDX range, so the Y axis autoscales to what's visible
+    mask = np.ones(len(d["idx_1"]), dtype=bool)
+    if PLOT_IDX_MIN is not None: mask &= d["idx_1"] >= PLOT_IDX_MIN
+    if PLOT_IDX_MAX is not None: mask &= d["idx_1"] <= PLOT_IDX_MAX
+    d = d[mask]
+
     fig, ax = plt.subplots(figsize=(11, 5))
     ax.plot(d["idx_1"], d["e_1"], label="M1", linewidth=1)
     ax.plot(d["idx_1"], d["e_2"], label="M2", linewidth=1)
+    ax.set_xlim(PLOT_IDX_MIN, PLOT_IDX_MAX)
+    ax.set_ylim(PLOT_Y_MIN, PLOT_Y_MAX)
     ax.set_xlabel("Reference IDX point")
     ax.set_ylabel("Signed error (counts)")
     ax.set_title(f"M1 and M2 signed error - {path}")
@@ -25,7 +41,7 @@ if len(sys.argv) > 2 and sys.argv[1] == "--plot":
     plt.show()
     sys.exit(0)
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "COM6"   # e.g. COM5, /dev/ttyACM0
+PORT = sys.argv[1] if len(sys.argv) > 1 else "COM5"   # e.g. COM5, /dev/ttyACM0
 BAUD = 230400
 
 HEADER = ("t,shape,"
@@ -65,7 +81,7 @@ def close_run():
 def open_run(shape):
     global f, run_no, rows
     run_no += 1
-    name = f"rig_log_{stamp}_run{run_no}_shape{shape}.csv"
+    name = os.path.join(SCRIPT_DIR, f"rig_log_{stamp}_run{run_no}_shape{shape}.csv")
     f = open(name, "w", newline="")
     f.write(HEADER + "\n")
     rows = 0
